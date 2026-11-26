@@ -1,0 +1,32 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    function allowed() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in [
+          "adhidon2@gmail.com"
+          // , "staff1@gmail.com", "staff2@gmail.com"
+        ];
+    }
+
+    // The bot writes with its service account (bypasses these rules).
+    // The app may read, and may only stamp "shared" on a slip.
+    match /slips/{order} {
+      allow read: if allowed();
+      allow update: if allowed()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shared_at', 'shared_by']);
+    }
+    match /pdfs/{order}   { allow read: if allowed(); }
+    match /review/{id}    { allow read: if allowed(); }
+
+    // Each phone registers its own notification address (the bot reads these with its service account).
+    match /devices/{token} {
+      allow create, update: if allowed()
+        && request.resource.data.keys().hasOnly(['email', 'updated'])
+        && request.resource.data.email == request.auth.token.email;
+      allow delete: if allowed();
+    }
+  }
+}

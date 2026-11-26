@@ -1,0 +1,5 @@
+pdfplumber==0.11.4
+requests>=2.31
+google-api-python-client>=2.120
+google-auth>=2.29
+google-cloud-firestore>=2.16
