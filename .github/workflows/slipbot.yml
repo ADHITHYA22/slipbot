@@ -11,13 +11,15 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install OCR engine
+        run: which tesseract || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr)
       - run: pip install -r requirements.txt
       - run: python slipbot.py
         env:
