@@ -17,10 +17,11 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
-from slip_reader import SlipParseError, read_slip, slip_filename
+from slip_reader import OcrUnavailable, SlipParseError, read_slip, slip_filename
 
 DONE_RE = re.compile(r"^[A-Za-z0-9]+-\d{2}\.\d{2}\.\d{4}-ORD-\d+\.pdf$")
 MAX_PDF = 800 * 1024          # Firestore documents are limited to 1 MB
+READER_VERSION = "3"          # raise this after improving the reader: files it rejected earlier get retried once
 
 
 # ----------------------------------------------------------------------------- core
@@ -37,7 +38,7 @@ def process_file(f, drive, store, notifier, log):
             tmp.flush()
             try:
                 slip = read_slip(tmp.name)
-            except SlipParseError:
+            except (SlipParseError, OcrUnavailable):
                 raise
             except Exception:                # damaged / password-protected PDF
                 raise SlipParseError("Could not read this PDF")
@@ -56,10 +57,12 @@ def process_file(f, drive, store, notifier, log):
                 "drive_id": f["id"], "notified": not notifier.enabled,
             }, data)
         drive.rename(f["id"], name, {"slipbot": "done"})
+        if hasattr(store, "clear_review"):
+            store.clear_review(f["id"])      # remove an old "Needs a look" card for this file
         log(f"OK      {f['name']} -> {name}")
     except SlipParseError as e:
         store.add_review(f["id"], {"name": f["name"], "error": str(e)})
-        drive.set_props(f["id"], {"slipbot_md5": f.get("md5") or "x"})
+        drive.set_props(f["id"], {"slipbot_md5": f.get("md5") or "x", "slipbot_ver": READER_VERSION})
         notifier.text(f"{f['name']}: {e}")
         log(f"REVIEW  {f['name']}: {e}")
 
@@ -71,7 +74,8 @@ def run(drive, store, notifier, now=None, max_age_hours=72, log=print):
     for f in drive.list():
         if DONE_RE.match(f["name"]):
             continue
-        if f.get("props", {}).get("slipbot_md5") == (f.get("md5") or "x"):
+        props = f.get("props", {})
+        if props.get("slipbot_md5") == (f.get("md5") or "x") and props.get("slipbot_ver") == READER_VERSION:
             continue
         if f["modified"] < oldest:
             continue
@@ -163,6 +167,9 @@ class FirestoreStore:
 
     def drop_device(self, token):
         self.db.collection("devices").document(token).delete()
+
+    def clear_review(self, drive_id):
+        self.db.collection("review").document(drive_id).delete()
 
     def add_review(self, drive_id, doc):
         self.db.collection("review").document(drive_id).set({**doc, "at": self.fs.SERVER_TIMESTAMP})

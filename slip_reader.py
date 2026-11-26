@@ -19,6 +19,10 @@ class SlipParseError(Exception):
     pass
 
 
+class OcrUnavailable(RuntimeError):
+    """Tesseract is not installed on this machine (a setup problem, not a bad slip)."""
+
+
 @dataclass
 class Product:
     index: str
@@ -53,21 +57,73 @@ def extract_text(path):
         return "\n".join((p.extract_text() or "") for p in pdf.pages)
 
 
-def parse_text(text):
-    if "PICKING & PACKING SLIP" not in text:
+HEADING_RE = re.compile(r"PICKING\s*&\s*PACKING\s*SLIP", re.I)
+
+
+def ocr_lines(path, psm=4):
+    """For PDFs whose text is drawn as shapes (no text layer): render each page and read it with
+    Tesseract. Returns a list of lines, top to bottom; each line is a list of (left_x, word)."""
+    try:
+        import pypdfium2 as pdfium
+        import pytesseract
+        from pytesseract import Output
+        pytesseract.get_tesseract_version()
+    except Exception as e:
+        raise OcrUnavailable(f"OCR is not available: {e}")
+    lines = []
+    for page in pdfium.PdfDocument(path):
+        img = page.render(scale=3).to_pil().convert("L")
+        d = pytesseract.image_to_data(img, config=f"--psm {psm}", output_type=Output.DICT)
+        rows = {}                                   # tesseract line -> (top, [(left, word)])
+        for i, w in enumerate(d["text"]):
+            if w.strip() and float(d["conf"][i]) >= 0:
+                key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
+                top, words = rows.setdefault(key, (d["top"][i], []))
+                words.append((d["left"][i], w.strip()))
+                rows[key] = (min(top, d["top"][i]), words)
+        for _, words in sorted(rows.values(), key=lambda r: r[0]):
+            lines.append(sorted(words))
+    return lines
+
+
+def ocr_columns(lines):
+    """Warehouse (left column) and Customer (right column) can each wrap onto two lines, so split
+    them by horizontal position rather than by spaces."""
+    for i, ln in enumerate(lines):
+        words = [w for _, w in ln]
+        if "Warehouse" in words and "Customer" in words:
+            col = next(x for x, w in ln if w == "Customer") - 20
+            left, right = [], []
+            for nxt in lines[i + 1:]:
+                if nxt[0][1].lower().startswith("transport"):
+                    break
+                for x, w in nxt:
+                    (left if x < col else right).append(w)
+            return {"warehouse": " ".join(left), "customer": " ".join(right)}
+    return None
+
+
+def parse_text(text, columns=None):
+    if not HEADING_RE.search(text):
         raise SlipParseError("Not a picking & packing slip")
 
     lines = [l.strip() for l in text.splitlines() if l.strip()]
 
     # --- Order no. + date (line after the "Order No. Date" header) ---
-    m = re.search(r"(ODR-(\d+))\s+(\d{2}-\d{2}-\d{4})", text)
+    m = re.search(r"\b[O0]DR\s*[-\u2013]\s*(\d+)\s+(\d{2})\s*[-\u2013/.]\s*(\d{2})\s*[-\u2013/.]\s*(\d{4})", text)
     if not m:
         raise SlipParseError("Order number / date not found")
-    order_no, order_number, date = m.group(1), int(m.group(2)), m.group(3)
+    order_number = int(m.group(1))
+    order_no = f"ODR-{order_number}"
+    date = f"{m.group(2)}-{m.group(3)}-{m.group(4)}"
 
     # --- Warehouse + customer (line after "Warehouse Customer") ---
     warehouse = customer = ""
+    if columns:                                  # OCR path: already split by column position
+        warehouse, customer = _clean(columns["warehouse"]), _clean(columns["customer"])
     for i, l in enumerate(lines):
+        if columns:
+            break
         if l.startswith("Warehouse") and "Customer" in l and i + 1 < len(lines):
             row = lines[i + 1]
             parts = row.split(" ", 1)
@@ -80,7 +136,7 @@ def parse_text(text):
     # --- Transport ---
     transport = ""
     for i, l in enumerate(lines):
-        if l == "Transport" and i + 1 < len(lines):
+        if l.lower() == "transport" and i + 1 < len(lines):
             transport = _clean(lines[i + 1])
             break
 
@@ -131,7 +187,7 @@ def parse_text(text):
 
     # --- Remarks (multi-line safe: capture until the next label) ---
     def remark(label, next_label):
-        pat = rf"{label}:\s*(.*?)(?=\n{next_label}|\Z)" if next_label else rf"{label}:\s*(.*)\Z"
+        pat = rf"{label}:\s*(.*?)\s*(?={next_label}:|\Z)" if next_label else rf"{label}:\s*(.*)\Z"
         mm = re.search(pat, text, re.S)
         return _clean(" ".join(mm.group(1).split())) if mm else ""
 
@@ -146,7 +202,20 @@ def parse_text(text):
 
 
 def read_slip(path):
-    return parse_text(extract_text(path))
+    text = extract_text(path)
+    if len(text.strip()) >= 20:                  # normal PDF with a text layer
+        return parse_text(text)
+    last = None                                  # no text layer: read the page as an image
+    for psm in (4, 6):                           # two OCR layout modes; the second is a fallback
+        lines = ocr_lines(path, psm)
+        if not lines:
+            continue
+        try:
+            return parse_text("\n".join(" ".join(w for _, w in ln) for ln in lines),
+                              columns=ocr_columns(lines))
+        except SlipParseError as e:
+            last = e
+    raise last or SlipParseError("No text found in this PDF")
 
 
 def slip_filename(slip, style="existing"):
